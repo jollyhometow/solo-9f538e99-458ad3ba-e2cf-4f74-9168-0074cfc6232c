@@ -216,3 +216,140 @@ def test_connect_error_and_timeout_classification(gw, monkeypatch):
 
     monkeypatch.setattr(gw, "_get", unavailable)
     assert asyncio.run(gw.call_upstream("a")).kind == "failure"
+
+
+# ---------------------------------------------------------------------------
+# Quarantine
+# ---------------------------------------------------------------------------
+
+
+def test_quarantine_blocks_new_queries_without_upstream_or_probe(gw):
+    fail = gw.Outcome("failure", "boom")
+    for _ in range(3):
+        _pass(gw, outcome=fail)
+    assert _state(gw)["state"] == gw.OPEN
+    conn = gw.connect()
+    try:
+        conn.execute("UPDATE breakers SET opened_at = opened_at - 3 WHERE artifact='a'")
+    finally:
+        conn.close()
+    before = _state(gw)
+    q = gw.quarantine_artifact("a", "bad download URL")
+    assert q.active and q.reason == "bad download URL" and q.episode == 1
+
+    adm = gw.admit("a")
+    assert not adm.allowed
+    assert adm.quarantined and adm.quarantine_reason == "bad download URL"
+    assert adm.quarantine_episode == q.episode
+    # Admission must not have elected/consumed the recovery probe.
+    after = _state(gw)
+    assert after["state"] == gw.OPEN
+    assert after["probe_gen"] == before["probe_gen"]
+    assert after["probe_holder"] is None
+
+
+def test_quarantine_reason_change_starts_new_episode(gw):
+    first = gw.quarantine_artifact("a", "reason one")
+    second = gw.quarantine_artifact("a", "reason two")
+    assert second.episode == first.episode + 1
+    assert second.reason == "reason two"
+    adm = gw.admit("a")
+    assert adm.quarantined and adm.quarantine_episode == second.episode
+
+
+def test_late_result_after_quarantine_is_discarded_even_after_release(gw):
+    """In-flight result admitted pre-quarantine never touches state after release."""
+    fail = gw.Outcome("failure", "boom")
+    for _ in range(3):
+        _pass(gw, outcome=fail)
+    assert _state(gw)["state"] == gw.OPEN
+    conn = gw.connect()
+    try:
+        conn.execute("UPDATE breakers SET opened_at = opened_at - 3 WHERE artifact='a'")
+    finally:
+        conn.close()
+
+    slow_probe = gw.admit("a")
+    assert slow_probe.allowed and slow_probe.role == "probe"
+
+    # Quarantine arrives while the probe is still in flight, then is released
+    # before the probe returns.
+    gw.quarantine_artifact("a", "wrong download URL")
+    released = gw.release_quarantine("a", "fixed")
+    assert not released.active and released.episode == slow_probe.quarantine_episode + 1
+
+    state_after_release = _state(gw)
+    assert state_after_release["state"] == gw.OPEN
+    assert state_after_release["failures"] == 3
+
+    result = gw.record_outcome("a", slow_probe, gw.Outcome("success", "200"))
+    assert result["effect"] == "quarantine_discarded"
+    row = _state(gw)
+    # No metadata verdict, no reset, no epoch bump, no failure change.
+    assert row["state"] == gw.OPEN
+    assert row["failures"] == 3
+    assert row["epoch"] == state_after_release["epoch"]
+    assert row["probe_holder"] is None
+    assert row["opened_at"] == state_after_release["opened_at"]
+
+
+def test_quarantine_cut_probe_allows_new_probe_after_release(gw):
+    fail = gw.Outcome("failure", "boom")
+    for _ in range(3):
+        _pass(gw, outcome=fail)
+    conn = gw.connect()
+    try:
+        conn.execute("UPDATE breakers SET opened_at = opened_at - 3 WHERE artifact='a'")
+    finally:
+        conn.close()
+    probe = gw.admit("a")
+    assert probe.role == "probe"
+    gw.quarantine_artifact("a", "isolate")
+    row = _state(gw)
+    assert row["state"] == gw.OPEN and row["probe_holder"] is None
+    # Quarantined: even though cooldown is long over, no probe is consumed.
+    assert gw.admit("a").quarantined
+    gw.release_quarantine("a")
+    # Cooldown is measured from the interrupted probe's start; waiting it out
+    # (simulated here) lets the normal rules elect a fresh probe.
+    conn = gw.connect()
+    try:
+        conn.execute("UPDATE breakers SET opened_at = opened_at - 3 WHERE artifact='a'")
+    finally:
+        conn.close()
+    again = gw.admit("a")
+    assert again.allowed and again.role == "probe"
+    assert again.probe_gen == probe.probe_gen + 1
+
+
+def test_quarantine_does_not_reset_breaker_on_release(gw):
+    fail = gw.Outcome("failure", "boom")
+    for _ in range(3):
+        _pass(gw, outcome=fail)
+    before = _state(gw)
+    gw.quarantine_artifact("a", "isolate")
+    gw.release_quarantine("a")
+    after = _state(gw)
+    assert after["state"] == gw.OPEN
+    assert after["failures"] == before["failures"] == 3
+    assert after["epoch"] == before["epoch"]
+    assert after["opened_at"] == before["opened_at"]
+    # New query still follows the original breaker rules (cooldown not elapsed).
+    adm = gw.admit("a")
+    assert not adm.allowed and not adm.quarantined and adm.state == gw.OPEN
+
+
+def test_quarantine_of_unknown_artifact_has_no_breaker_side_effect(gw):
+    q = gw.quarantine_artifact("fresh", "typo in upstream")
+    assert q.active
+    assert _state(gw, "fresh") is None
+    adm = gw.admit("fresh")
+    assert adm.quarantined
+    assert _state(gw, "fresh") is None
+    gw.release_quarantine("fresh")
+    # Release does not fabricate breaker state either.
+    assert _state(gw, "fresh") is None
+    adm = gw.admit("fresh")
+    assert adm.allowed and adm.role == "normal"
+    row = _state(gw, "fresh")
+    assert row["state"] == gw.CLOSED and row["failures"] == 0

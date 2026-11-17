@@ -63,6 +63,8 @@
   .pill.closed { background: rgba(52,211,153,.12); color: var(--green); border-color: rgba(52,211,153,.35); }
   .pill.open { background: rgba(248,113,113,.12); color: var(--red); border-color: rgba(248,113,113,.35); }
   .pill.half_open { background: rgba(251,191,36,.12); color: var(--amber); border-color: rgba(251,191,36,.4); }
+  .pill.quarantined { background: rgba(192,132,252,.14); color: #c084fc; border-color: rgba(192,132,252,.45); }
+  .pill.released { background: rgba(148,163,184,.12); color: var(--muted); border-color: var(--border); }
   .pill.normal { background: rgba(96,165,250,.12); color: var(--blue); border-color: rgba(96,165,250,.35); }
   .pill.gray { background: #222a42; color: var(--muted); border-color: var(--border); }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -77,6 +79,8 @@
   .log .kind-opened, .log .kind-probe_failed { color: var(--red); }
   .log .kind-probe_success, .log .kind-reset { color: var(--green); }
   .log .kind-stale_success_ignored, .log .kind-probe_stale, .log .kind-probe_abandoned { color: var(--amber); }
+  .log .kind-quarantined, .log .kind-quarantine_released { color: #c084fc; }
+  .log .kind-quarantine_discarded, .log .kind-probe_interrupted { color: var(--amber); }
   #results { display: grid; gap: 8px; max-height: 360px; overflow-y: auto; margin-top: 12px; }
   .res {
     display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: center;
@@ -169,11 +173,39 @@
   </div>
 
   <section>
+    <h2>制品隔离 <small>按制品名填写原因；隔离期间新查询直接返回原因，不访问目录、不消耗探测</small></h2>
+    <div class="row">
+      <div style="flex:2 1 240px">
+        <label for="qArtifact">制品名</label>
+        <input id="qArtifact" type="text" value="example-app.json" autocomplete="off" />
+      </div>
+      <div style="flex:3 1 320px">
+        <label for="qReason">原因（隔离时必填）</label>
+        <input id="qReason" type="text" placeholder="例如：目录给出的下载地址错误（INC-1234）" autocomplete="off" />
+      </div>
+      <button class="danger" id="quarantineBtn">隔离</button>
+      <button id="releaseBtn">解除隔离</button>
+    </div>
+    <div class="hint" id="qSelected">选中制品状态：尚未查询</div>
+    <div class="hint" id="qStatus">隔离记录：读取中…</div>
+    <table style="margin-top:12px">
+      <thead>
+        <tr>
+          <th>制品</th><th>隔离状态</th><th>原因</th>
+          <th class="num">隔离代次</th><th>隔离时间</th><th>解除时间</th>
+        </tr>
+      </thead>
+      <tbody id="quarantineBody"></tbody>
+    </table>
+    <div class="empty" id="quarantineEmpty">暂无隔离记录。</div>
+  </section>
+
+  <section>
     <h2>熔断状态 <small>每 2 秒自动刷新；状态保存在 SQLite，重启后保留</small></h2>
     <table>
       <thead>
         <tr>
-          <th>制品</th><th>状态</th><th class="num">连续失败</th><th class="num">冷却剩余</th>
+          <th>制品</th><th>状态</th><th>熔断器</th><th>隔离</th><th class="num">连续失败</th><th class="num">冷却剩余</th>
           <th class="num">探测代次</th><th class="num">纪元</th><th>最近错误</th>
         </tr>
       </thead>
@@ -241,24 +273,29 @@ async function runQuery() {
   $("#queryBtn").disabled = false;
 
   const rejected = all.filter(x => x.status === 503).length;
+  const quarantined = all.filter(x => x.status === 423).length;
   const failed = all.filter(x => x.status >= 500 && x.status !== 503).length;
-  banner(`完成 ${all.length} 个查询（墙钟 ${wall}ms）：成功 ${all.length - rejected - failed}，熔断拒绝 ${rejected}，上游失败 ${failed}`,
-         rejected || failed ? "warn" : "ok");
+  banner(`完成 ${all.length} 个查询（墙钟 ${wall}ms）：成功 ${all.length - rejected - quarantined - failed}，熔断拒绝 ${rejected}，已隔离 ${quarantined}，上游失败 ${failed}`,
+         rejected || quarantined || failed ? "warn" : "ok");
   refresh();
 }
 
 function renderResult(idx, name, res, dt) {
   const b = res.body || {};
+  const quarantined = res.status === 423 && b.error === "quarantined";
   const rejected = res.status === 503 && b.error === "circuit_open";
   const ok = res.status === 200;
-  const cls = ok ? "ok" : rejected ? "rejected" : "fail";
+  const cls = ok ? "ok" : (rejected || quarantined) ? "rejected" : "fail";
   const label = ok ? pill("200 成功", "closed")
+    : quarantined ? pill("423 已隔离", "quarantined")
     : rejected ? pill("503 熔断拒绝", "open")
     : pill(`${res.status} 上游失败`, "half_open");
   const role = b.role ? pill(b.role === "probe" ? "恢复探测" : "正常调用", b.role === "probe" ? "half_open" : "normal") : "";
   const who = `#${idx + 1} ${esc(name)} · worker ${esc(b.pid ?? "–")} · ${dt}ms`;
   const meta = ok
     ? `${role} ${pill("breaker: " + (b.breaker_state || "closed"), b.breaker_state || "closed")} ${pill(b.breaker_effect || "", "gray")} · 版本 ${esc(b.metadata?.metadata?.version ?? "–")}`
+    : quarantined
+      ? `${pill("隔离原因", "quarantined")} ${esc(b.reason || "–")} · 未访问目录 · 代次 ${esc(b.episode ?? "?")}${b.in_flight_discarded ? " · 在途结果已丢弃" : ""}`
     : `${role} ${rejected ? `重试约 ${esc(b.retry_after ?? "?")}s 后 · 状态 ${esc(b.state || "open")}` : esc(b.detail || b.error || "")} ${b.breaker_effect ? pill(b.breaker_effect, "gray") : ""}`;
   const detail = (ok || b.metadata)
     ? `<pre>${esc(JSON.stringify(b.metadata ?? b, null, 2))}</pre>` : "";
@@ -299,6 +336,64 @@ async function applyMode(mode) {
   await refresh();
 }
 
+// ---------------------------------------------------------------- quarantine
+function renderQuarantines(items) {
+  const active = items.filter(q => q.active);
+  $("#quarantineEmpty").style.display = items.length ? "none" : "block";
+  $("#quarantineBody").innerHTML = items.map(q => `<tr>
+      <td>${esc(q.artifact)}</td>
+      <td>${q.active ? pill("已隔离", "quarantined") : pill("已解除", "released")}</td>
+      <td title="${esc(q.reason || "")}">${esc(q.reason || "–")}</td>
+      <td class="num">${q.episode}</td>
+      <td>${q.quarantined_at ? new Date(q.quarantined_at * 1000).toLocaleString("zh-CN", { hour12: false }) : "–"}</td>
+      <td>${q.released_at ? new Date(q.released_at * 1000).toLocaleString("zh-CN", { hour12: false }) : "–"}</td>
+    </tr>`).join("");
+  $("#qStatus").textContent = active.length
+    ? `当前已隔离 ${active.length} 个制品：` + active.map(q => `${q.artifact}（${q.reason}）`).join("；")
+    : "当前没有处于隔离状态的制品。";
+}
+
+async function loadQuarantineFor(name) {
+  if (!name) return;
+  const r = await jget(`/api/quarantine/${encodeURIComponent(name)}`);
+  if (!r.ok) return;
+  const q = r.body;
+  $("#qSelected").textContent = q.active
+    ? `选中制品：${q.artifact} 已隔离 · ${q.reason}（代次 ${q.episode}）`
+    : q.episode
+      ? `选中制品：${q.artifact} 已解除（最近代次 ${q.episode}，原因：${q.reason || "–"}）`
+      : `选中制品：${q.artifact} 未隔离`;
+}
+
+async function quarantineCurrent() {
+  const name = $("#qArtifact").value.trim();
+  const reason = $("#qReason").value.trim();
+  if (!name) { banner("请输入要隔离的制品名"); return; }
+  if (!reason) { banner("隔离必须填写原因"); $("#qReason").focus(); return; }
+  const r = await jget(`/api/quarantine/${encodeURIComponent(name)}`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ reason }),
+  });
+  if (!r.ok) { banner("隔离失败：" + (r.body.detail || r.body.error || r.status)); return; }
+  banner(`已隔离 ${r.body.artifact}：${r.body.reason}（新查询直接返回原因，不再访问目录）`);
+  await refresh();
+  await loadQuarantineFor(name);
+}
+
+async function releaseCurrent() {
+  const name = $("#qArtifact").value.trim();
+  if (!name) { banner("请输入要解除隔离的制品名"); return; }
+  const reason = $("#qReason").value.trim();
+  const r = await jget(`/api/quarantine/${encodeURIComponent(name)}`, {
+    method: "DELETE", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ reason: reason || "手动解除" }),
+  });
+  if (!r.ok) { banner("解除失败：" + (r.body.detail || r.body.error || r.status)); return; }
+  banner(r.body.active ? `${name} 仍处于隔离状态` : `已解除 ${name} 的隔离；新查询按原熔断规则处理`);
+  await refresh();
+  await loadQuarantineFor(name);
+}
+
 // ---------------------------------------------------------------- status
 async function refresh() {
   if (state.inflight > 0) return;
@@ -311,16 +406,29 @@ async function refresh() {
     $("#breakerEmpty").style.display = rows.length ? "none" : "block";
     $("#breakerBody").innerHTML = rows.map(b => {
       const cls = b.state === "half_open" ? "half_open" : b.state;
+      const q = b.quarantine || {};
+      const qcell = q.active
+        ? pill("已隔离", "quarantined") + ` <span title="${esc(q.reason || "")}">${esc((q.reason || "").slice(0, 36))}</span>`
+        : q.episode ? pill("已解除", "released") : pill("–", "gray");
+      const breakerCell = b.breaker_state == null
+        ? pill("–", "gray")
+        : pill(b.breaker_state, b.breaker_state);
+      const cooldown = b.state === "open" ? b.cooldown_remaining.toFixed(2) + "s" : "–";
+      const overall = q.active ? pill("已隔离", "quarantined") : pill(b.state, cls);
       return `<tr>
         <td>${esc(b.artifact)}</td>
-        <td>${pill(b.state, cls)}</td>
+        <td>${overall}</td>
+        <td>${breakerCell}</td>
+        <td>${qcell}</td>
         <td class="num">${b.failures} / ${data.threshold}</td>
-        <td class="num">${b.state === "open" ? b.cooldown_remaining.toFixed(2) + "s" : "–"}</td>
+        <td class="num">${cooldown}</td>
         <td class="num">${b.probe_gen}</td>
         <td class="num">${b.epoch}</td>
         <td title="${esc(b.last_error || "")}">${esc((b.last_error || "").slice(0, 48))}</td>
       </tr>`;
     }).join("");
+
+    renderQuarantines(data.quarantines || []);
 
     const byMode = data.gateway_upstream?.by_mode || {};
     $("#gwHits").textContent = fmt(data.gateway_upstream?.hits ?? 0);
@@ -350,14 +458,20 @@ $("#delay").addEventListener("change", () => { if (state.mode === "delay") apply
 $("#refreshStatsBtn").addEventListener("click", refresh);
 $("#resetUpstreamBtn").addEventListener("click", async () => { await jget("/api/upstream-stats/reset", { method: "POST" }); await refresh(); });
 $("#resetAllBtn").addEventListener("click", async () => {
-  if (!confirm("重置所有熔断状态与计数？")) return;
+  if (!confirm("重置所有熔断状态与计数？（隔离状态不会被清除）")) return;
   await jget("/api/reset", { method: "POST" });
   await jget("/api/upstream-stats/reset", { method: "POST" });
-  $("#results").innerHTML = ""; banner("已重置");
+  $("#results").innerHTML = ""; banner("已重置熔断状态（隔离记录保留）");
   await refresh();
 });
 
+$("#quarantineBtn").addEventListener("click", quarantineCurrent);
+$("#releaseBtn").addEventListener("click", releaseCurrent);
+$("#qArtifact").addEventListener("change", () => loadQuarantineFor($("#qArtifact").value.trim()));
+$("#qArtifact").addEventListener("keydown", e => { if (e.key === "Enter") loadQuarantineFor($("#qArtifact").value.trim()); });
+
 loadMode();
+loadQuarantineFor($("#qArtifact").value.trim());
 refresh();
 setInterval(refresh, 2000);
 </script>
